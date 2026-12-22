@@ -1,22 +1,142 @@
 name: Dependabot auto-merge
+
 on:
-  pull_request:
-    branches:
-      - main
+  schedule:
+    - cron: '12,42 * * * *'
+  workflow_dispatch:
 
 permissions:
-  pull-requests: write
-  contents: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: dependency-updates-main
+  cancel-in-progress: false
+
 jobs:
-  dependabot:
+  prepare:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+
+    outputs:
+      pr: ${{ steps.candidate.outputs.pr }}
+      head: ${{ steps.candidate.outputs.head }}
+      base: ${{ steps.candidate.outputs.base }}
+      version: ${{ steps.candidate.outputs.version }}
+
     steps:
-      - name: Dependabot metadata
-        id: dependabot-metadata
-        uses: dependabot/fetch-metadata@v3
-      - name: Enable auto-merge for Dependabot PRs
-        run: gh pr merge --auto --merge "$PR_URL"
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Select and validate Docker dependency PR
+        id: candidate
         env:
-          PR_URL: ${{github.event.pull_request.html_url}}
-          GH_TOKEN: ${{secrets.GITHUB_TOKEN}}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          PR=$(gh pr list --base main --state open --author 'app/dependabot' --limit 100 --json number,headRefOid,isDraft,files,headRepositoryOwner,isCrossRepository --jq '[.[] | select(.isDraft == false and .isCrossRepository == false and ([.files[].path] == ["Dockerfile"]))] | sort_by(.number) | .[0].number // empty')
+
+          if [ -z "$PR" ]; then
+            echo 'No eligible Docker PR'
+            exit 0
+          fi
+
+          HEAD=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
+          BASE=$(git rev-parse HEAD)
+
+          git fetch origin "refs/pull/$PR/head"
+
+          test "$(git rev-parse FETCH_HEAD)" = "$HEAD"
+          git merge-base --is-ancestor "$BASE" "$HEAD"
+          test "$(git diff --name-only "$BASE" "$HEAD")" = Dockerfile
+
+          git show "${HEAD}:Dockerfile" > "$RUNNER_TEMP/candidate"
+
+          OLD=$(awk '/^FROM pihole\/pihole:/{print $2; exit}' Dockerfile)
+          NEW=$(awk '/^FROM pihole\/pihole:/{print $2; exit}' "$RUNNER_TEMP/candidate")
+
+          [[ "$NEW" =~ ^pihole/pihole:[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$OLD" != "$NEW"
+
+          sed "s|^FROM $OLD\$|FROM $NEW|" Dockerfile > "$RUNNER_TEMP/expected"
+          cmp "$RUNNER_TEMP/expected" "$RUNNER_TEMP/candidate"
+
+          CURRENT=$(grep -m1 -o 'unbound=[^[:space:]"]*' Dockerfile | cut -d= -f2)
+
+          AVAILABLE=$(docker run --rm --entrypoint sh "$NEW" \
+            -c 'apk update >/dev/null && apk search -x unbound' \
+            | sed -n 's/^unbound-//p')
+
+          [[ "$AVAILABLE" =~ ^[0-9][0-9A-Za-z.+_~-]*-r[0-9]+$ ]]
+
+          COMPARISON=$(docker run --rm --entrypoint sh "$NEW" \
+            -c 'apk version -t "$1" "$2"' -- "$AVAILABLE" "$CURRENT")
+
+          case "$COMPARISON" in
+            '>'|'=') ;;
+            *)
+              echo 'Unbound downgrade or invalid comparison; manual review required'
+              exit 1
+              ;;
+          esac
+
+          printf 'pr=%s\nhead=%s\nbase=%s\nversion=%s\n' \
+            "$PR" "$HEAD" "$BASE" "$AVAILABLE" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: prepare
+    if: needs.prepare.outputs.pr != ''
+    uses: ./.github/workflows/docker-smoke-test.yml
+    with:
+      ref: ${{ needs.prepare.outputs.head }}
+      unbound: ${{ needs.prepare.outputs.version }}
+
+  merge:
+    needs: [prepare, test]
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: write
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.base }}
+          fetch-depth: 0
+
+      - name: Integrate exactly the tested tree
+        env:
+          PR: ${{ needs.prepare.outputs.pr }}
+          HEAD: ${{ needs.prepare.outputs.head }}
+          BASE: ${{ needs.prepare.outputs.base }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TREE: ${{ needs.test.outputs.tree }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh pr view "$PR" --json state --jq .state)" = OPEN
+          test "$(gh pr view "$PR" --json headRefOid --jq .headRefOid)" = "$HEAD"
+
+          git fetch origin main "refs/pull/$PR/head"
+          test "$(git rev-parse origin/main)" = "$BASE"
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          git merge --no-ff --no-commit "$HEAD"
+
+          [[ "$VERSION" =~ ^[0-9][0-9A-Za-z.+_~-]*-r[0-9]+$ ]]
+
+          sed -i -E "s/(unbound=)[^[:space:]\"]+/\1${VERSION}/" Dockerfile
+
+          git add Dockerfile
+          test "$(git write-tree)" = "$TREE"
+
+          git commit -m "Merge Dependabot PR #${PR} with compatible Unbound ${VERSION}"
+          git push origin HEAD:refs/heads/main
+
+          gh workflow run docker-image-ci.yml --ref main
