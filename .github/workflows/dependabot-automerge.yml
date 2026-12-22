@@ -140,3 +140,225 @@ jobs:
           git push origin HEAD:refs/heads/main
 
           gh workflow run docker-image-ci.yml --ref main
+
+  merge-actions:
+    needs: [prepare, merge]
+    if: >-
+      always() &&
+      github.ref == 'refs/heads/main' &&
+      needs.prepare.result == 'success' &&
+      (needs.merge.result == 'success' ||
+       needs.merge.result == 'skipped')
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+      checks: read
+
+    steps:
+      - name: Find eligible GitHub Actions updates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          def gh(*args):
+              return subprocess.check_output(
+                  ["gh", *args], text=True
+              ).strip()
+
+          def api(path):
+              return json.loads(gh("api", path))
+
+          def version(value):
+              match = re.fullmatch(
+                  r"v?(\d+)(?:\.(\d+))?(?:\.(\d+))?",
+                  value
+              )
+              if not match:
+                  return None
+              return tuple(int(x or 0) for x in match.groups())
+
+          action_line = re.compile(
+              r"^(\s*-?\s*uses:\s*)"
+              r"([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)"
+              r"@(v?\d+(?:\.\d+){0,2})"
+              r"(\s*(?:#.*)?)$"
+          )
+
+          def safe_patch(patch):
+              removed = []
+              added = []
+
+              for line in patch.splitlines():
+                  if line.startswith("-"):
+                      removed.append(line[1:])
+                  elif line.startswith("+"):
+                      added.append(line[1:])
+
+              if not removed or len(removed) != len(added):
+                  return False
+
+              for old, new in zip(removed, added):
+                  before = action_line.fullmatch(old)
+                  after = action_line.fullmatch(new)
+
+                  if not before or not after:
+                      return False
+
+                  if before.group(1, 2, 4) != after.group(1, 2, 4):
+                      return False
+
+                  old_version = version(before.group(3))
+                  new_version = version(after.group(3))
+
+                  if old_version is None or new_version is None:
+                      return False
+
+                  if old_version[0] != new_version[0]:
+                      return False
+
+                  if new_version <= old_version:
+                      return False
+
+              return True
+
+          prs = json.loads(gh(
+              "pr", "list",
+              "--repo", repo,
+              "--base", "main",
+              "--state", "open",
+              "--author", "app/dependabot",
+              "--limit", "100",
+              "--json", "number"
+          ))
+
+          for entry in sorted(prs, key=lambda x: x["number"]):
+              number = entry["number"]
+              pr = api(f"repos/{repo}/pulls/{number}")
+
+              if pr["user"]["login"] != "dependabot[bot]":
+                  continue
+
+              if pr["draft"] or pr["state"] != "open":
+                  continue
+
+              if pr["head"]["repo"]["full_name"] != repo:
+                  continue
+
+              if pr["base"]["ref"] != "main":
+                  continue
+
+              if not pr["head"]["ref"].startswith(
+                  "dependabot/github_actions/"
+              ):
+                  continue
+
+              if not 1 <= pr["changed_files"] <= 100:
+                  continue
+
+              files = api(
+                  f"repos/{repo}/pulls/{number}/files?per_page=100"
+              )
+
+              if len(files) != pr["changed_files"]:
+                  continue
+
+              if not all(
+                  f["filename"].startswith(".github/workflows/")
+                  and f["filename"].endswith((".yml", ".yaml"))
+                  and f["status"] == "modified"
+                  and safe_patch(f.get("patch", ""))
+                  for f in files
+              ):
+                  print(f"PR #{number}: manual review required")
+                  continue
+
+              head = pr["head"]["sha"]
+              base = api(
+                  f"repos/{repo}/git/ref/heads/main"
+              )["object"]["sha"]
+
+              comparison = api(
+                  f"repos/{repo}/compare/{base}...{head}"
+              )
+
+              if comparison["behind_by"] != 0:
+                  print(f"PR #{number}: waiting for rebase")
+                  continue
+
+              runs = api(
+                  f"repos/{repo}/actions/workflows/"
+                  f"docker-image-ci.yml/runs"
+                  f"?event=pull_request&head_sha={head}&per_page=100"
+              )["workflow_runs"]
+
+              matching = [
+                  run for run in runs
+                  if any(
+                      item["number"] == number
+                      and item["head"]["sha"] == head
+                      and item["base"]["sha"] == base
+                      for item in run.get("pull_requests", [])
+                  )
+              ]
+
+              if not matching:
+                  print(f"PR #{number}: waiting for matching CI")
+                  continue
+
+              latest = max(
+                  matching,
+                  key=lambda run: (
+                      run["run_number"],
+                      run["run_attempt"]
+                  )
+              )
+
+              if (
+                  latest["status"] != "completed"
+                  or latest["conclusion"] != "success"
+              ):
+                  print(f"PR #{number}: CI not successful")
+                  continue
+
+              current = api(f"repos/{repo}/pulls/{number}")
+              current_base = api(
+                  f"repos/{repo}/git/ref/heads/main"
+              )["object"]["sha"]
+
+              if (
+                  current["state"] != "open"
+                  or current["head"]["sha"] != head
+                  or current_base != base
+              ):
+                  print(f"PR #{number}: changed during validation")
+                  continue
+
+              print(f"Merging validated GitHub Actions PR #{number}")
+
+              subprocess.run(
+                  [
+                      "gh", "pr", "merge", str(number),
+                      "--repo", repo,
+                      "--merge",
+                      "--match-head-commit", head
+                  ],
+                  check=True
+              )
+
+              break
+          else:
+              print("No eligible GitHub Actions updates")
+          PY
