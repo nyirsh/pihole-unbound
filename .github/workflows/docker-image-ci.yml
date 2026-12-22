@@ -1,118 +1,34 @@
 name: Docker Image CI
 
-env:
-  PIHOLE_VERSION:
-  UNBOUND_VERSION:
-  SHORT_VERSION:
-  FULL_VERSION:
-
 on:
   pull_request:
-    branches:
-      - main
+    branches: [main]
     paths:
       - Dockerfile
       - pihole-unbound/**
-      - .github/workflows/docker-image-ci.yml
+      - .github/workflows/**
 
   push:
-    branches:
-      - main
+    branches: [main]
     paths:
       - Dockerfile
+      - pihole-unbound/**
 
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   smoke-test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    permissions:
-      contents: read
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Build test image
-        run: |
-          docker build -t pihole-unbound:test \
-            -f Dockerfile ./pihole-unbound
-
-      - name: Validate Unbound configuration
-        run: |
-          docker run --rm \
-            --entrypoint sh \
-            pihole-unbound:test \
-            -c 'mkdir -p /var/lib/unbound && cp /usr/share/pihole-unbound/root.hints /var/lib/unbound/root.hints && unbound-checkconf'
-
-      - name: Start container
-        run: |
-          docker run -d \
-            --name pihole-unbound-test \
-            -e TZ=UTC \
-            -e FTLCONF_webserver_api_password=testpassword \
-            -e FTLCONF_dns_upstreams=127.0.0.1#5335 \
-            -e FTLCONF_dns_listeningMode=all \
-            pihole-unbound:test
-
-      - name: Wait for healthy container
-        run: |
-          for i in $(seq 1 60); do
-            STATUS=$(docker inspect \
-              --format '{{.State.Health.Status}}' \
-              pihole-unbound-test)
-
-            echo "Health status: $STATUS"
-
-            if [ "$STATUS" = "healthy" ]; then
-              exit 0
-            fi
-
-            if [ "$STATUS" = "unhealthy" ]; then
-              docker logs pihole-unbound-test
-              exit 1
-            fi
-
-            sleep 5
-          done
-
-          docker logs pihole-unbound-test
-          exit 1
-
-      - name: Test DNS resolution
-        run: |
-          for PORT in 5335 53; do
-            echo "Testing DNS on port $PORT"
-
-            RESULT=$(docker exec pihole-unbound-test \
-              dig @127.0.0.1 -p "$PORT" example.com A \
-              +time=5 +tries=2 +short)
-
-            echo "DNS result: $RESULT"
-
-            if ! echo "$RESULT" | grep -Eq \
-              '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
-              echo "::error::No IPv4 DNS answer on port $PORT"
-              exit 1
-            fi
-          done
-
-      - name: Cleanup
-        if: always()
-        run: |
-          docker logs pihole-unbound-test || true
-          docker rm -f pihole-unbound-test || true
+    uses: ./.github/workflows/docker-smoke-test.yml
+    with:
+      ref: ${{ github.sha }}
 
   build:
     needs: smoke-test
 
-    if: >-
-      github.event_name == 'push' ||
-      github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
 
     concurrency:
       group: docker-publish-main
@@ -134,37 +50,22 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@v4.1.4
         with:
-          cosign-release: "v2.2.4"
+          cosign-release: 'v2.2.4'
 
       - name: Extract versions
         shell: bash
         run: |
           PIHOLE_VERSION=$(awk '/^FROM pihole\/pihole:/{split($2, a, ":"); print a[2]; exit}' Dockerfile)
 
-          if [ -z "$PIHOLE_VERSION" ]; then
-            echo "::error::No pihole/pihole base image found in Dockerfile"
-            exit 1
-          fi
-
           UNBOUND_VERSION=$(grep -m1 -o 'unbound=[^[:space:]"]*' Dockerfile | cut -d= -f2)
 
-          if [ -z "$UNBOUND_VERSION" ]; then
-            echo "::error::No 'unbound=<version>' found in Dockerfile"
-            exit 1
-          fi
-
-          echo "Pi-hole: $PIHOLE_VERSION / Unbound: $UNBOUND_VERSION"
-
-          SUFFIX=""
-          if [ "$GITHUB_REF_NAME" != "main" ]; then
-            SUFFIX="-$(printf '%s' "$GITHUB_REF_NAME" | tr -c 'A-Za-z0-9_.-' '-')"
-          fi
+          test -n "$PIHOLE_VERSION" && test -n "$UNBOUND_VERSION"
 
           {
-            echo "PIHOLE_VERSION=${PIHOLE_VERSION}"
-            echo "UNBOUND_VERSION=${UNBOUND_VERSION}"
-            echo "SHORT_VERSION=${PIHOLE_VERSION}${SUFFIX}"
-            echo "FULL_VERSION=${PIHOLE_VERSION}-${UNBOUND_VERSION}${SUFFIX}"
+            echo "PIHOLE_VERSION=$PIHOLE_VERSION"
+            echo "UNBOUND_VERSION=$UNBOUND_VERSION"
+            echo "SHORT_VERSION=$PIHOLE_VERSION"
+            echo "FULL_VERSION=$PIHOLE_VERSION-$UNBOUND_VERSION"
           } >> "$GITHUB_ENV"
 
       - name: Set up QEMU
@@ -193,10 +94,12 @@ jobs:
           images: |
             docker.io/${{ github.repository_owner }}/pihole-unbound
             ghcr.io/${{ github.repository_owner }}/pihole-unbound
+
           tags: |
             type=raw,value=${{ env.SHORT_VERSION }}
             type=raw,value=${{ env.FULL_VERSION }}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=latest
+
           labels: |
             org.opencontainers.image.source=https://github.com/pi-hole/docker-pi-hole
             org.opencontainers.image.version=${{ env.FULL_VERSION }}
@@ -218,26 +121,28 @@ jobs:
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
           DIGEST: ${{ steps.build-and-push.outputs.digest }}
-        run: echo "${TAGS}" | xargs -I {} cosign sign --yes {}@${DIGEST}
+        run: |
+          echo "${TAGS}" | xargs -I {} cosign sign --yes {}@${DIGEST}
 
       - name: Prepare release notes
         id: notes
-        if: github.ref == 'refs/heads/main'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           OWNER: ${{ github.repository_owner }}
         run: |
           if gh release view "$FULL_VERSION" >/dev/null 2>&1; then
-            echo "::notice::Release $FULL_VERSION already exists, skipping release"
-            echo "create=false" >> "$GITHUB_OUTPUT"
+            echo 'create=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           PREV_TAG=$(gh release view --json tagName -q .tagName 2>/dev/null || true)
           PREV_PIHOLE="${PREV_TAG%%-*}"
           PREV_UNBOUND=""
-          [ "$PREV_TAG" != "$PREV_PIHOLE" ] && PREV_UNBOUND="${PREV_TAG#*-}"
+
+          if [ "$PREV_TAG" != "$PREV_PIHOLE" ]; then
+            PREV_UNBOUND="${PREV_TAG#*-}"
+          fi
 
           PIHOLE_NOTES="https://github.com/pi-hole/docker-pi-hole/releases/tag/${PIHOLE_VERSION}"
           UNBOUND_UPSTREAM="${UNBOUND_VERSION%-r*}"
@@ -245,15 +150,17 @@ jobs:
 
           if [ -z "$PREV_PIHOLE" ]; then
             PIHOLE_LINE="**Pi-hole** ${PIHOLE_VERSION} ([release notes](${PIHOLE_NOTES}))"
-          elif [ "$PREV_PIHOLE" != "$PIHOLE_VERSION" ]; then
-            PIHOLE_LINE="**Pi-hole** ${PREV_PIHOLE} → ${PIHOLE_VERSION} ([release notes](${PIHOLE_NOTES}))"
-          else
+          elif [ "$PREV_PIHOLE" = "$PIHOLE_VERSION" ]; then
             PIHOLE_LINE="**Pi-hole** ${PIHOLE_VERSION} (unchanged)"
+          else
+            PIHOLE_LINE="**Pi-hole** ${PREV_PIHOLE} → ${PIHOLE_VERSION} ([release notes](${PIHOLE_NOTES}))"
           fi
 
           if [ -z "$PREV_UNBOUND" ]; then
             UNBOUND_LINE="**Unbound** ${UNBOUND_VERSION} ([release notes](${UNBOUND_NOTES}))"
           elif [ "$PREV_UNBOUND" = "$UNBOUND_VERSION" ]; then
+            UNBOUND_LINE="**Unbound** ${UNBOUND_VERSION} (unchanged)"
+          elif [ "${PREV_UNBOUND%-r*}" = "$UNBOUND_UPSTREAM" ]; then
             UNBOUND_LINE="**Unbound** ${PREV_UNBOUND} → ${UNBOUND_VERSION} (Alpine package rebuild, no upstream changes)"
           else
             UNBOUND_LINE="**Unbound** ${PREV_UNBOUND} → ${UNBOUND_VERSION} ([release notes](${UNBOUND_NOTES}))"
@@ -262,30 +169,30 @@ jobs:
           NOTES="$RUNNER_TEMP/release-notes.md"
 
           {
-            echo "## Versions"
+            echo '## Versions'
             echo
             echo "- ${PIHOLE_LINE}"
             echo "- ${UNBOUND_LINE}"
             echo
-            echo "## Images"
+            echo '## Images'
             echo
-            echo "Repos:"
+            echo 'Repos:'
             echo "- ${OWNER}/pihole-unbound"
             echo "- ghcr.io/${OWNER}/pihole-unbound"
             echo
-            echo "Tags:"
-            echo "- latest"
+            echo 'Tags:'
+            echo '- latest'
             echo "- ${SHORT_VERSION}"
             echo "- ${FULL_VERSION}"
           } > "$NOTES"
 
           cat "$NOTES"
 
-          echo "create=true" >> "$GITHUB_OUTPUT"
+          echo 'create=true' >> "$GITHUB_OUTPUT"
           echo "path=$NOTES" >> "$GITHUB_OUTPUT"
 
       - name: Create Release
-        if: github.ref == 'refs/heads/main' && steps.notes.outputs.create == 'true'
+        if: steps.notes.outputs.create == 'true'
         uses: softprops/action-gh-release@v3.0.6
         with:
           name: ${{ env.FULL_VERSION }}
