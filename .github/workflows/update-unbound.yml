@@ -1,74 +1,102 @@
 name: Update Unbound version
 
 on:
-    schedule:
-        - cron: "0 3 * * *"
-    workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
-    group: update-unbound-${{ github.ref }}
-    cancel-in-progress: false
+  group: dependency-updates-main
+  cancel-in-progress: false
 
 jobs:
-    update:
-        if: github.ref_name == 'main'
-        runs-on: ubuntu-latest
-        permissions:
-            contents: write # commit the Dockerfile change
-            actions: write # trigger the image build
-        steps:
-            - uses: actions/checkout@v7
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
 
-            - name: Look up available Unbound version
-              id: check
-              shell: bash
-              run: |
-                  BASE=$(awk '/^FROM pihole\/pihole:/{print $2; exit}' Dockerfile)
-                  [ -n "$BASE" ] || { echo "::error::No pihole/pihole base image found in Dockerfile"; exit 1; }
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+      version: ${{ steps.check.outputs.version }}
 
-                  AVAILABLE=$(docker run --rm --entrypoint sh "$BASE" \
-                    -c 'apk update >/dev/null && apk search -x unbound' \
-                    | sed -n 's/^unbound-//p' | head -1 || true)
-                  [ -n "$AVAILABLE" ] || { echo "::error::Could not determine the available Unbound version"; exit 1; }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          persist-credentials: false
 
-                  CURRENT=$(grep -m1 -o 'unbound=[^[:space:]"]*' Dockerfile | cut -d= -f2 || true)
-                  [ -n "$CURRENT" ] || { echo "::error::No 'unbound=<version>' found in Dockerfile"; exit 1; }
+      - name: Look up available Unbound version
+        id: check
+        shell: bash
+        run: |
+          BASE=$(awk '/^FROM pihole\/pihole:/{print $2; exit}' Dockerfile)
+          CURRENT=$(grep -m1 -o 'unbound=[^[:space:]"]*' Dockerfile | cut -d= -f2)
 
-                  echo "Base: $BASE"
-                  echo "Pinned: $CURRENT / Available: $AVAILABLE"
+          [[ "$BASE" =~ ^pihole/pihole:[0-9]+\.[0-9]+\.[0-9]+$ ]]
 
-                  # Alpine package version comparison (including -rN revision).
-                  # Do not replace a pinned version with an older package.
-                  COMPARISON=$(docker run --rm --entrypoint sh "$BASE" \
-                    -c 'apk version -t "$1" "$2"' -- "$AVAILABLE" "$CURRENT")
-                  case "$COMPARISON" in
-                    '>') ;;
-                    '='|'<' ) echo "::notice::Skipping Unbound update: available version is not newer"; exit 0 ;;
-                    *) echo "::error::Unexpected apk version comparison: $COMPARISON"; exit 1 ;;
-                  esac
+          AVAILABLE=$(docker run --rm --entrypoint sh "$BASE" \
+            -c 'apk update >/dev/null && apk search -x unbound' \
+            | sed -n 's/^unbound-//p')
 
-                  if [ "$CURRENT" != "$AVAILABLE" ]; then
-                    sed -i -E "s/(unbound=)[^[:space:]\"]+/\1${AVAILABLE}/" Dockerfile
-                    echo "::notice::Unbound ${CURRENT} -> ${AVAILABLE}"
-                    echo "updated=true" >> "$GITHUB_OUTPUT"
-                    echo "version=${AVAILABLE}" >> "$GITHUB_OUTPUT"
-                  fi
+          [[ "$AVAILABLE" =~ ^[0-9][0-9A-Za-z.+_~-]*-r[0-9]+$ ]]
 
-            - name: Commit and push
-              if: steps.check.outputs.updated == 'true'
-              env:
-                  VERSION: ${{ steps.check.outputs.version }}
-              run: |
-                  git config user.name "github-actions[bot]"
-                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-                  git add Dockerfile
-                  git commit -m "Update Unbound to ${VERSION}"
-                  git push
+          COMPARISON=$(docker run --rm --entrypoint sh "$BASE" \
+            -c 'apk version -t "$1" "$2"' -- "$AVAILABLE" "$CURRENT")
 
-            # Pushes made with GITHUB_TOKEN don't trigger other workflows, so the image build has to be started explicitly.
-            - name: Trigger Docker Image CI
-              if: steps.check.outputs.updated == 'true'
-              env:
-                  GH_TOKEN: ${{ github.token }}
-                  REF: ${{ github.ref_name }}
-              run: gh workflow run docker-image-ci.yml --ref "$REF"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+          case "$COMPARISON" in
+            '>')
+              echo "version=$AVAILABLE" >> "$GITHUB_OUTPUT"
+              ;;
+            '='|'<')
+              echo 'No newer Unbound package'
+              ;;
+            *)
+              exit 1
+              ;;
+          esac
+
+  test:
+    needs: prepare
+    if: needs.prepare.outputs.version != ''
+    uses: ./.github/workflows/docker-smoke-test.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+      unbound: ${{ needs.prepare.outputs.version }}
+
+  publish:
+    needs: [prepare, test]
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+      actions: write
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Commit tested tree
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TREE: ${{ needs.test.outputs.tree }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9][0-9A-Za-z.+_~-]*-r[0-9]+$ ]]
+
+          sed -i -E "s/(unbound=)[^[:space:]\"]+/\1${VERSION}/" Dockerfile
+
+          git add Dockerfile
+          test "$(git write-tree)" = "$TREE"
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          git commit -m "Update Unbound to ${VERSION}"
+          git push origin HEAD:refs/heads/main
+
+          gh workflow run docker-image-ci.yml --ref main
