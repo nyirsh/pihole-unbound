@@ -193,7 +193,7 @@ jobs:
 
       - name: Create Release
         if: steps.notes.outputs.create == 'true'
-        uses: softprops/action-gh-release@v3.0.6
+        uses: softprops/action-gh-release@v3.1.1
         with:
           name: ${{ env.FULL_VERSION }}
           tag_name: ${{ env.FULL_VERSION }}
